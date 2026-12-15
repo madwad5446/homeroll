@@ -64,6 +64,11 @@ create table if not exists public.occurrences (
   unique (chore_id, date)
 );
 
+-- ---------- Table access (row level security below still decides which rows) ----------
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on public.households, public.members, public.chores, public.occurrences to authenticated;
+revoke all on public.invites from anon, authenticated;
+
 -- ---------- Helper functions ----------
 
 create or replace function public.is_member(hid uuid) returns boolean
