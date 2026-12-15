@@ -1,0 +1,28 @@
+# Homeroll
+
+A shared household chore calendar. Install it from the browser to your home screen (it's a PWA). Data lives in Supabase, so everyone in the household sees the same chores.
+
+## Setup
+
+1. In Supabase, open **SQL Editor → New query**, paste in `supabase-setup.sql` and press **Run**.
+2. In Supabase, check that **Authentication → Sign In / Providers → Allow anonymous sign-ins** is on.
+3. Turn on GitHub Pages: **Settings → Pages → Deploy from a branch → main / (root)**.
+
+## How it works
+
+- **Starting a household:** whoever starts one becomes its Head of Household (HoH).
+- **Invites:** from the Family tab, a HoH can make a single-use QR code or 6-digit PIN. One kind adds a member; the other adds or upgrades someone to HoH.
+- **Joining:** people join with a code and pick their name. No password. The phone remembers them.
+- **Chores:** a chore can happen once, every X days, weeks or months, or on set days of the week (optionally every N weeks).
+- **Calendar changes:** assigning, moving or removing a chore from the calendar changes that one day only. Editing a chore from the Chores tab changes every day it repeats.
+- **Missed chores:** these stay on their day, marked as missed. A HoH can move one to a different day.
+
+## Files
+
+- `index.html`: page and styles
+- `app.js`: the app
+- `recur.js`: date and repeat rules
+- `sw.js`: offline cache
+- `manifest.webmanifest`: install settings
+- `icons/`: app icons
+- `supabase-setup.sql`: database tables, security rules and functions
