@@ -12,7 +12,22 @@ const cors = {
 const json = (b: unknown, status = 200) =>
   new Response(JSON.stringify(b), { status, headers: { ...cors, "Content-Type": "application/json" } });
 
-const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+// Server key: the legacy service role key, or the new secret key, whichever this project provides.
+function serverKey(): string {
+  const legacy = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (legacy) return legacy;
+  const raw = Deno.env.get("SUPABASE_SECRET_KEYS");
+  if (raw) {
+    try {
+      const o = JSON.parse(raw);
+      const v = o && typeof o === "object" ? (o.default ?? Object.values(o)[0]) : null;
+      if (typeof v === "string") return v;
+    } catch (_) { /* fall through */ }
+  }
+  throw new Error("No server key available to the function");
+}
+
+const db = createClient(Deno.env.get("SUPABASE_URL")!, serverKey(), {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
