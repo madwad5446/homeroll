@@ -39,6 +39,11 @@ create table if not exists public.app_secrets (
 alter table public.app_secrets enable row level security;
 revoke all on public.app_secrets from anon, authenticated;
 
+-- The push server function reads these with the server role.
+grant usage on schema public to service_role;
+grant all on public.app_secrets, public.households, public.members, public.chores,
+  public.occurrences, public.push_subscriptions, public.invites to service_role;
+
 -- When a phone is unlinked from a person, stop sending that person's reminders to the old phone.
 create or replace function public.members_push_cleanup() returns trigger
 language plpgsql security definer set search_path = public as $$
