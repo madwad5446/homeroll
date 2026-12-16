@@ -15,7 +15,8 @@ const S = {
   uid: null, memberships: [], hid: null, household: null, me: null,
   members: [], chores: [], occ: [], idx: {},
   week: null, mine: false, tab: 'cal', channel: null,
-  form: null, pickColor: null, join: null, sheetKey: null
+  form: null, pickColor: null, join: null, sheetKey: null,
+  pushMembers: new Set()
 };
 
 // ---------- small helpers ----------
@@ -77,13 +78,15 @@ async function loadMemberships() {
 async function loadHousehold() {
   const hid = S.hid;
   const ws = S.week, we = R.addDays(ws, 6);
-  const [h, m, c, o] = await Promise.all([
+  const [h, m, c, o, p] = await Promise.all([
     sb.from('households').select('*').eq('id', hid).maybeSingle(),
     sb.from('members').select('*').eq('household_id', hid).order('created_at'),
     sb.from('chores').select('*').eq('household_id', hid).order('name'),
     sb.from('occurrences').select('*').eq('household_id', hid)
-      .or(`and(date.gte.${ws},date.lte.${we}),and(moved_to.gte.${ws},moved_to.lte.${we})`)
+      .or(`and(date.gte.${ws},date.lte.${we}),and(moved_to.gte.${ws},moved_to.lte.${we})`),
+    sb.from('push_subscriptions').select('member_id').eq('household_id', hid)
   ]);
+  S.pushMembers = new Set(p.error ? [] : (p.data || []).map(x => x.member_id));
   for (const r of [h, m, c, o]) if (r.error) throw r.error;
   if (hid !== S.hid) return; // switched while loading
   S.household = h.data;
@@ -102,6 +105,86 @@ async function openHousehold(hid) {
   subscribe();
   S.tab = 'cal';
   renderMain();
+  syncPush();
+}
+
+// ---------- push notifications ----------
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const pushOnHere = () => pushSupported() && Notification.permission === 'granted' && load('hr-push') === '1';
+function b64ToBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  s += '='.repeat((4 - s.length % 4) % 4);
+  return Uint8Array.from(atob(s), c => c.charCodeAt(0));
+}
+async function fnError(error) {
+  try { const b = await error.context.json(); if (b && b.error) return new Error(b.error); } catch (e) { }
+  return error;
+}
+async function vapidKey() {
+  const k = load('hr-vapid');
+  if (k) return k;
+  const { data, error } = await sb.functions.invoke('push', { body: { action: 'publicKey' } });
+  if (error) throw await fnError(error);
+  store('hr-vapid', data.publicKey);
+  return data.publicKey;
+}
+// Save this phone's push address for every household you are in.
+async function savePushSub(sub) {
+  const j = sub.toJSON();
+  const rows = S.memberships.map(m => ({ household_id: m.household_id, member_id: m.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }));
+  if (!rows.length) return;
+  const { error } = await sb.from('push_subscriptions').upsert(rows, { onConflict: 'member_id,endpoint' });
+  if (error) throw error;
+}
+async function syncPush() {
+  if (!pushOnHere()) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(await vapidKey()) });
+    await savePushSub(sub);
+  } catch (e) { console.warn('push sync', e); }
+}
+async function enablePush() {
+  if (isIOS() && !isStandalone()) return toast('Add Homeroll to your Home Screen first, then turn on notifications from there', true);
+  if (!pushSupported()) return toast('This browser cannot get notifications', true);
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') return toast('Notifications are blocked. Allow them for Homeroll in your phone settings.', true);
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(await vapidKey()) });
+  await savePushSub(sub);
+  store('hr-push', '1');
+  await loadHousehold();
+  renderMain();
+  toast('Notifications are on for this phone');
+}
+async function disablePush() {
+  store('hr-push', null);
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint).eq('user_id', S.uid);
+      await sub.unsubscribe();
+    }
+  } catch (e) { console.warn(e); }
+  await loadHousehold();
+  renderMain();
+  toast('Notifications are off for this phone');
+}
+function pushCardHtml() {
+  let body;
+  if (pushOnHere()) {
+    body = '<p>On for this phone. You get a notification when a Head of Household sends you a reminder.</p><button class="btn" data-act="pushoff">Turn off</button>';
+  } else if (isIOS() && !isStandalone()) {
+    body = '<p>On iPhone, add Homeroll to your Home Screen first (Share, then Add to Home Screen). Then open it from there and turn notifications on.</p>';
+  } else if (!pushSupported()) {
+    body = '<p>This browser cannot get notifications.</p>';
+  } else {
+    body = '<p>Get a notification when a Head of Household sends you a chore reminder.</p><button class="btn primary" data-act="pushon">Turn on notifications</button>';
+  }
+  return `<div class="card"><h2>Notifications</h2>${body}</div>`;
 }
 
 async function lostHousehold() {
@@ -283,7 +366,7 @@ function familyView() {
       <span class="av" style="background:${esc(m.color)}">${initial(m.name)}</span>
       <span class="li-main">
         <span class="li-title">${esc(m.name)}${m.id === S.me.id ? ' <span class="you">you</span>' : ''}</span>
-        <span class="li-sub">${m.role === 'admin' ? 'Head of Household' : 'Member'} · ${m.user_id ? 'Uses the app' : 'No phone linked'}</span>
+        <span class="li-sub">${m.role === 'admin' ? 'Head of Household' : 'Member'} · ${!m.user_id ? 'No phone linked' : admin ? (S.pushMembers.has(m.id) ? 'Notifications on' : 'Notifications off') : 'Uses the app'}</span>
       </span>
       ${admin ? '<span class="chev">›</span>' : ''}
     </button>`).join('');
@@ -323,6 +406,7 @@ function moreView() {
       ${isAdmin() ? '<button class="li" data-act="renamehh"><span class="li-main"><span class="li-title">Rename household</span></span><span class="chev">›</span></button>' : ''}
       <button class="li" data-act="leave"><span class="li-main"><span class="li-title danger-t">Leave this household</span></span></button>
     </div>
+    ${pushCardHtml()}
     ${installHtml()}
     <p class="fine">This phone is linked to <b>${esc(S.me.name)}</b> with no password. If you delete the app or clear its data, ask a Head of Household to tap your name, choose <b>Unlink phone</b>, and send you a new code.</p>`;
 }
@@ -391,6 +475,7 @@ function openOccSheet(key) {
         ${S.members.map(m => `<button class="person ${m.id === it.assignee ? 'on' : ''}" style="--c:${esc(m.color)}" data-act="assign" data-key="${key}" data-m="${m.id}"><span class="dot"></span>${esc(m.name)}</button>`).join('')}
         <button class="person ${!it.assignee ? 'on' : ''}" data-act="assign" data-key="${key}" data-m=""><span class="dot none"></span>Nobody</button>
       </div>
+      ${reminderHtml(it, a, key)}
       <h3>Move to another day <span class="opt">this day only</span></h3>
       <div class="inrow"><input type="date" id="moveDate" value="${it.show}"><button class="btn" data-act="move" data-key="${key}">Move</button></div>
       <div class="btnrow">
@@ -398,6 +483,17 @@ function openOccSheet(key) {
         <button class="btn ghost" data-act="editchore" data-id="${c.id}">Edit the whole chore</button>
       </div>` : `<p class="who">Assigned to <b>${a ? esc(a.name) : 'nobody'}</b>.</p>`}
   `, 'occ:' + key);
+}
+
+function reminderHtml(it, a, key) {
+  if (!a) return '';
+  let inner;
+  if (!a.user_id) inner = `<p class="fine">${esc(a.name)} does not have the app on a phone, so they cannot get reminders.</p>`;
+  else if (!S.pushMembers.has(a.id)) inner = `<p class="fine">${esc(a.name)} has not turned on notifications yet. They can do it in <b>More → Notifications</b> on their phone.</p>`;
+  else inner = `
+    <input id="pushNote" maxlength="140" placeholder="Add a note (optional)" autocomplete="off">
+    <button class="btn full" data-act="sendpush" data-key="${key}">🔔 Send reminder to ${esc(a.name)}</button>`;
+  return `<h3>Remind ${esc(a.name)}</h3>${inner}`;
 }
 
 async function upsertOcc(it, fields) {
@@ -583,6 +679,22 @@ const ACT = {
     const { error } = await sb.rpc('set_complete', { p_chore: it.chore.id, p_date: it.date, p_done: done });
     if (error) { toast(errMsg(error), true); }
     queueRefresh();
+  },
+
+  pushon() { return enablePush(); },
+  pushoff() { return disablePush(); },
+  async sendpush(el) {
+    const it = S.idx[el.dataset.key];
+    const a = memberById(it.assignee);
+    const note = ($('#pushNote') && $('#pushNote').value.trim()) || '';
+    el.disabled = true;
+    el.textContent = 'Sending…';
+    const { data, error } = await sb.functions.invoke('push', { body: { action: 'send', chore_id: it.chore.id, date: it.date, note } });
+    el.disabled = false;
+    el.textContent = '🔔 Send reminder to ' + (a ? a.name : '');
+    if (error) throw await fnError(error);
+    if (data.sent > 0) { toast('Reminder sent to ' + data.name); closeSheet(); }
+    else { toast((data.name || 'They') + ' has no phone with notifications on', true); queueRefresh(); }
   },
 
   async assign(el) {

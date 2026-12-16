@@ -8,6 +8,12 @@ A shared household chore calendar. Install it from the browser to your home scre
 2. In Supabase, check that **Authentication → Sign In / Providers → Allow anonymous sign-ins** is on.
 3. Turn on GitHub Pages: **Settings → Pages → Deploy from a branch → main / (root)**.
 
+## Push reminders
+
+- **Setup:** run `supabase-push.sql`, then deploy `supabase/functions/push/index.ts` as an Edge Function named `push`, with JWT verification off. The function checks who is signing in itself. The push signing keys are made on first use and kept in the private `app_secrets` table.
+- **Turning on notifications:** each person goes to **More → Notifications → Turn on notifications**. On iPhone this only works after adding Homeroll to the Home Screen (iOS 16.4 or later).
+- **Sending a reminder:** a HoH taps a chore on the calendar, adds an optional note, and taps **Send reminder**. It goes to every phone the assigned person has turned notifications on for.
+
 ## How it works
 
 - **Starting a household:** whoever starts one becomes its Head of Household (HoH).
