@@ -89,7 +89,9 @@ Deno.serve(async (req) => {
 
     const { data: occ } = await db.from("occurrences").select("*")
       .eq("chore_id", choreId).eq("date", date).maybeSingle();
-    const assigneeId = occ && occ.assignee_set ? occ.assignee_id : chore.default_assignee;
+    // Who it belongs to that day: a one-day reassignment, the rotation group's turn, or the usual person.
+    const { data: assigneeId, error: ae } = await db.rpc("chore_assignee", { p_chore: choreId, p_date: date });
+    if (ae) throw ae;
     if (!assigneeId) return json({ error: "Nobody is assigned to this chore" }, 400);
     const { data: who } = await db.from("members").select("name").eq("id", assigneeId).maybeSingle();
     const { data: subs } = await db.from("push_subscriptions").select("*").eq("member_id", assigneeId);
