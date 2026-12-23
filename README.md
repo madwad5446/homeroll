@@ -14,6 +14,14 @@ A shared household chore calendar. Install it from the browser to your home scre
 - **Turning on notifications:** each person goes to **More → Notifications → Turn on notifications**. On iPhone this only works after adding Homeroll to the Home Screen (iOS 16.4 or later).
 - **Sending a reminder:** a HoH taps a chore on the calendar, adds an optional note, and taps **Send reminder**. It goes to every phone the assigned person has turned notifications on for.
 
+## Rotation groups
+
+- **Setup:** run `supabase-groups.sql`.
+- **Making a group:** a HoH creates a group in the Family tab (for example "Kids") and taps people in the order they take turns.
+- **Using it:** in a chore's **Usually done by**, pick the ↻ group. Each time the chore comes up, it goes to the next person.
+- **Reassigning a day:** if a HoH gives one day to someone else, or removes that day, the person it skipped takes the next turn. **Back to rotation** undoes a one-day change.
+- **Keeping things in step:** the turn logic is in both `app.js` (`rotationTurns`) and the database (`chore_assignee`), so check-offs and reminders always agree with the calendar.
+
 ## How it works
 
 - **Starting a household:** whoever starts one becomes its Head of Household (HoH).

@@ -1,6 +1,6 @@
 // Homeroll service worker: app files come from the network when online, from cache when offline,
 // and chore reminders arrive here as push notifications.
-const CACHE = 'homeroll-v2';
+const CACHE = 'homeroll-v3';
 const SHELL = ['./', './index.html', './app.js', './recur.js', './manifest.webmanifest', './icons/icon-192.png'];
 
 self.addEventListener('install', e => {

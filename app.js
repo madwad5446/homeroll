@@ -16,7 +16,8 @@ const S = {
   members: [], chores: [], occ: [], idx: {},
   week: null, mine: false, tab: 'cal', channel: null,
   form: null, pickColor: null, join: null, sheetKey: null,
-  pushMembers: new Set()
+  pushMembers: new Set(),
+  groups: [], groupMembers: [], overrides: [], rotCache: {}
 };
 
 // ---------- small helpers ----------
@@ -78,14 +79,19 @@ async function loadMemberships() {
 async function loadHousehold() {
   const hid = S.hid;
   const ws = S.week, we = R.addDays(ws, 6);
-  const [h, m, c, o, p] = await Promise.all([
+  const [h, m, c, o, p, ...rest] = await Promise.all([
     sb.from('households').select('*').eq('id', hid).maybeSingle(),
     sb.from('members').select('*').eq('household_id', hid).order('created_at'),
     sb.from('chores').select('*').eq('household_id', hid).order('name'),
     sb.from('occurrences').select('*').eq('household_id', hid)
       .or(`and(date.gte.${ws},date.lte.${we}),and(moved_to.gte.${ws},moved_to.lte.${we})`),
-    sb.from('push_subscriptions').select('member_id').eq('household_id', hid)
+    sb.from('push_subscriptions').select('member_id').eq('household_id', hid),
+    sb.from('groups').select('*').eq('household_id', hid).order('name'),
+    sb.from('group_members').select('*').eq('household_id', hid).order('position'),
+    sb.from('occurrences').select('chore_id,date,assignee_set,assignee_id,skipped').eq('household_id', hid)
+      .lte('date', we).or('assignee_set.eq.true,skipped.eq.true')
   ]);
+  const [g, gm, ov] = rest;
   S.pushMembers = new Set(p.error ? [] : (p.data || []).map(x => x.member_id));
   for (const r of [h, m, c, o]) if (r.error) throw r.error;
   if (hid !== S.hid) return; // switched while loading
@@ -93,6 +99,10 @@ async function loadHousehold() {
   S.members = m.data || [];
   S.chores = c.data || [];
   S.occ = o.data || [];
+  S.groups = g.error ? [] : (g.data || []);
+  S.groupMembers = gm.error ? [] : (gm.data || []);
+  S.overrides = ov.error ? [] : (ov.data || []);
+  S.rotCache = {};
   S.me = S.members.find(x => x.user_id === S.uid) || null;
 }
 
@@ -200,7 +210,7 @@ function subscribe() {
   if (S.channel) { sb.removeChannel(S.channel); S.channel = null; }
   const hid = S.hid;
   const ch = sb.channel('hh-' + hid);
-  ['members', 'chores', 'occurrences'].forEach(t =>
+  ['members', 'chores', 'occurrences', 'groups', 'group_members'].forEach(t =>
     ch.on('postgres_changes', { event: '*', schema: 'public', table: t, filter: `household_id=eq.${hid}` }, queueRefresh));
   ch.on('postgres_changes', { event: '*', schema: 'public', table: 'households', filter: `id=eq.${hid}` }, queueRefresh);
   ch.subscribe();
@@ -222,6 +232,42 @@ async function refresh() {
   } catch (e) { console.warn(e); }
 }
 
+// ---------- rotation groups ----------
+const groupById = id => S.groups.find(g => g.id === id);
+function groupOrder(gid) {
+  return S.groupMembers.filter(x => x.group_id === gid)
+    .sort((a, b) => (a.position - b.position) || (a.member_id < b.member_id ? -1 : 1))
+    .map(x => x.member_id);
+}
+function groupNames(gid) { return groupOrder(gid).map(id => (memberById(id) || {}).name).filter(Boolean); }
+// Whose turn it is on each day a group chore comes up, through `upTo`.
+// Turns go in order; a day given to someone else (or removed) does not use up the skipped person's turn.
+// Must match chore_assignee() in supabase-groups.sql.
+function rotationTurns(c, upTo) {
+  const cached = S.rotCache[c.id];
+  if (cached && cached.upTo >= upTo) return cached.turns;
+  const ids = groupOrder(c.assignee_group);
+  const turns = {};
+  if (ids.length) {
+    const ov = new Map(S.overrides.filter(o => o.chore_id === c.id).map(o => [o.date, o]));
+    let idx = 0;
+    for (let d = c.start_date; d <= upTo; d = R.addDays(d, 1)) {
+      if (!R.matches(c, d)) continue;
+      const sched = ids[idx % ids.length];
+      turns[d] = sched;
+      const o = ov.get(d);
+      if (o && (o.skipped || (o.assignee_set && o.assignee_id !== sched))) continue;
+      idx++;
+    }
+  }
+  S.rotCache[c.id] = { upTo, turns };
+  return turns;
+}
+function scheduledAssignee(c, date) {
+  if (!c.assignee_group) return c.default_assignee;
+  return rotationTurns(c, R.addDays(S.week, 6) > date ? R.addDays(S.week, 6) : date)[date] || null;
+}
+
 // ---------- week items ----------
 function weekItems() {
   const ws = S.week;
@@ -232,7 +278,8 @@ function weekItems() {
   const items = [];
   const mk = (c, date, show, o) => ({
     key: c.id + '|' + date, chore: c, date, show, o,
-    assignee: o && o.assignee_set ? o.assignee_id : c.default_assignee,
+    assignee: o && o.assignee_set ? o.assignee_id : scheduledAssignee(c, date),
+    rotating: !!c.assignee_group && !(o && o.assignee_set),
     done: !!(o && o.completed_at),
     moved: !!(o && o.moved_to && o.moved_to !== o.date)
   });
@@ -326,7 +373,7 @@ function chipHtml(it, t) {
   const a = memberById(it.assignee);
   const missed = !it.done && it.show < t;
   const color = a ? a.color : '#B8B2A7';
-  const meta = [a ? esc(a.name) : 'Unassigned'];
+  const meta = [(a ? esc(a.name) : 'Unassigned') + (it.rotating ? ' ↻' : '')];
   if (it.chore.category) meta.push(esc(it.chore.category));
   if (it.moved) meta.push('moved');
   return `
@@ -343,13 +390,14 @@ function chipHtml(it, t) {
 
 function choresView() {
   const rows = S.chores.map(c => {
-    const a = memberById(c.default_assignee);
+    const a = c.assignee_group ? null : memberById(c.default_assignee);
+    const grp = c.assignee_group ? groupById(c.assignee_group) : null;
     return `
       <button class="li" data-act="editchore" data-id="${c.id}">
-        <span class="bar" style="background:${a ? esc(a.color) : '#B8B2A7'}"></span>
+        <span class="bar" style="background:${grp ? 'var(--teal2)' : a ? esc(a.color) : '#B8B2A7'}"></span>
         <span class="li-main">
           <span class="li-title">${esc(c.name)}</span>
-          <span class="li-sub">${esc(R.label(c.recurrence))}${c.recurrence && c.recurrence.type === 'once' ? ' · ' + fmtShort(c.start_date) : ''} · ${a ? esc(a.name) : 'Unassigned'}${c.category ? ' · ' + esc(c.category) : ''}</span>
+          <span class="li-sub">${esc(R.label(c.recurrence))}${c.recurrence && c.recurrence.type === 'once' ? ' · ' + fmtShort(c.start_date) : ''} · ${grp ? '↻ ' + esc(grp.name) : a ? esc(a.name) : 'Unassigned'}${c.category ? ' · ' + esc(c.category) : ''}</span>
         </span>
         <span class="chev">›</span>
       </button>`;
@@ -382,7 +430,48 @@ function familyView() {
         </div>
       </div>` : ''}
     <div class="list">${rows}</div>
-    ${admin ? '<button class="btn ghost full" data-act="addmember">+ Add someone without a phone</button>' : ''}`;
+    ${admin ? '<button class="btn ghost full" data-act="addmember">+ Add someone without a phone</button>' : ''}
+    ${groupsSection(admin)}`;
+}
+
+function groupsSection(admin) {
+  if (!admin && !S.groups.length) return '';
+  const rows = S.groups.map(g => {
+    const names = groupNames(g.id);
+    const uses = S.chores.filter(c => c.assignee_group === g.id).length;
+    return `
+      <button class="li" data-act="group" data-id="${g.id}">
+        <span class="av grp-av">↻</span>
+        <span class="li-main"><span class="li-title">${esc(g.name)}</span>
+        <span class="li-sub">${names.map(esc).join(' → ') || 'No one yet'}${uses ? ' · ' + uses + ' chore' + (uses === 1 ? '' : 's') : ''}</span></span>
+        ${admin ? '<span class="chev">›</span>' : ''}
+      </button>`;
+  }).join('');
+  return `
+    <h2 class="sec">Rotation groups</h2>
+    ${rows ? `<div class="list">${rows}</div>` : '<p class="fine">A rotation group is a set of people who take turns on a chore, like "Kids" for taking out the trash.</p>'}
+    ${admin ? '<button class="btn ghost full" data-act="addgroup">+ New rotation group</button>' : ''}`;
+}
+
+function openGroupSheet(id) {
+  const g = id ? groupById(id) : null;
+  S.gpick = g ? groupOrder(g.id) : [];
+  openSheet(`
+    <div class="sh-head"><h2>${g ? 'Edit group' : 'New rotation group'}</h2><button class="x" data-act="close" aria-label="Close">✕</button></div>
+    <p class="sh-sub">Tap people in the order they take turns. Tap again to take someone out.</p>
+    <label>Group name<input id="gName" maxlength="40" value="${esc(g ? g.name : '')}" placeholder="Kids" autocomplete="off"></label>
+    <h3>Who takes turns</h3>
+    <div class="people" id="gPeople">${groupPickHtml()}</div>
+    <button class="btn primary full" data-act="savegroup" data-id="${id || ''}">Save group</button>
+    ${g ? `<button class="btn ghost full danger-t" data-act="delgroup" data-id="${id}">Delete group</button>` : ''}
+  `, 'group');
+}
+function groupPickHtml() {
+  return S.members.map(m => {
+    const pos = S.gpick.indexOf(m.id);
+    return `<button type="button" class="person ${pos >= 0 ? 'on' : ''}" style="--c:${esc(m.color)}" data-act="gpick" data-m="${m.id}">
+      ${pos >= 0 ? `<span class="num">${pos + 1}</span>` : '<span class="dot"></span>'}${esc(m.name)}</button>`;
+  }).join('');
 }
 
 function moreView() {
@@ -473,16 +562,28 @@ function openOccSheet(key) {
       <h3>Assigned to <span class="opt">this day only</span></h3>
       <div class="people">
         ${S.members.map(m => `<button class="person ${m.id === it.assignee ? 'on' : ''}" style="--c:${esc(m.color)}" data-act="assign" data-key="${key}" data-m="${m.id}"><span class="dot"></span>${esc(m.name)}</button>`).join('')}
-        <button class="person ${!it.assignee ? 'on' : ''}" data-act="assign" data-key="${key}" data-m=""><span class="dot none"></span>Nobody</button>
+        <button class="person ${!it.assignee && !it.rotating ? 'on' : ''}" data-act="assign" data-key="${key}" data-m=""><span class="dot none"></span>Nobody</button>
+        ${c.assignee_group && !it.rotating ? `<button class="person grp" data-act="assign" data-key="${key}" data-m="__rot">↻ Back to rotation</button>` : ''}
       </div>
+      ${rotationNote(it)}
       ${reminderHtml(it, a, key)}
       <h3>Move to another day <span class="opt">this day only</span></h3>
       <div class="inrow"><input type="date" id="moveDate" value="${it.show}"><button class="btn" data-act="move" data-key="${key}">Move</button></div>
       <div class="btnrow">
         <button class="btn ghost" data-act="skip" data-key="${key}">Remove from this day</button>
         <button class="btn ghost" data-act="editchore" data-id="${c.id}">Edit the whole chore</button>
-      </div>` : `<p class="who">Assigned to <b>${a ? esc(a.name) : 'nobody'}</b>.</p>`}
+      </div>` : `<p class="who">Assigned to <b>${a ? esc(a.name) : 'nobody'}</b>.</p>${rotationNote(it)}`}
   `, 'occ:' + key);
+}
+
+function rotationNote(it) {
+  const c = it.chore;
+  if (!c.assignee_group) return '';
+  const grp = groupById(c.assignee_group);
+  const names = groupNames(c.assignee_group);
+  if (!grp) return '';
+  const base = `Rotates through <b>${esc(grp.name)}</b>: ${names.map(esc).join(' → ') || 'nobody yet'}.`;
+  return `<p class="fine">${base}${it.rotating ? '' : ' This day was given to someone else, so the person it skipped takes the next turn.'}</p>`;
 }
 
 function reminderHtml(it, a, key) {
@@ -514,7 +615,8 @@ function openChoreForm(id, date) {
   S.form = {
     type: r.type || 'once',
     days: new Set(r.type === 'weekdays' ? (r.days || []) : [R.dow(start)]),
-    assignee: c ? c.default_assignee : null
+    assignee: c && !c.assignee_group ? c.default_assignee : null,
+    group: c ? c.assignee_group : null
   };
   openSheet(`
     <div class="sh-head"><h2>${c ? 'Edit chore' : 'New chore'}</h2><button class="x" data-act="close" aria-label="Close">✕</button></div>
@@ -543,8 +645,12 @@ function openChoreForm(id, date) {
     <label id="endWrap">Stop repeating after <span class="opt">optional</span><input type="date" id="fEnd" value="${c && c.end_date ? c.end_date : ''}"></label>
     <h3>Usually done by</h3>
     <div class="people" id="fPeople">
+      ${S.groups.map(g => `<button type="button" class="person grp ${g.id === S.form.group ? 'on' : ''}" data-act="fassign" data-g="${g.id}">↻ ${esc(g.name)}</button>`).join('')}
       ${S.members.map(m => `<button type="button" class="person ${m.id === S.form.assignee ? 'on' : ''}" style="--c:${esc(m.color)}" data-act="fassign" data-m="${m.id}"><span class="dot"></span>${esc(m.name)}</button>`).join('')}
-      <button type="button" class="person ${!S.form.assignee ? 'on' : ''}" data-act="fassign" data-m=""><span class="dot none"></span>Nobody</button>
+      <button type="button" class="person ${!S.form.assignee && !S.form.group ? 'on' : ''}" data-act="fassign" data-m=""><span class="dot none"></span>Nobody</button>
+    </div>
+    <p class="fine" id="fGroupHint">${S.groups.length ? 'Pick a ↻ group to take turns.' : 'To have people take turns, make a rotation group in the Family tab.'}</p>
+    <div>
     </div>
     <button class="btn primary full" data-act="savechore" data-id="${id || ''}">Save chore</button>
     ${c ? `<button class="btn ghost full danger-t" data-act="delchore" data-id="${id}">Delete chore</button>` : ''}
@@ -699,6 +805,12 @@ const ACT = {
 
   async assign(el) {
     const it = S.idx[el.dataset.key];
+    if (el.dataset.m === '__rot') {
+      await upsertOcc(it, { assignee_id: null, assignee_set: false });
+      openOccSheet(it.key);
+      toast('Back to the rotation');
+      return;
+    }
     const m = el.dataset.m || null;
     await upsertOcc(it, { assignee_id: m, assignee_set: true });
     openOccSheet(it.key);
@@ -732,7 +844,8 @@ const ACT = {
     el.classList.toggle('on', S.form.days.has(i));
   },
   fassign(el) {
-    S.form.assignee = el.dataset.m || null;
+    S.form.group = el.dataset.g || null;
+    S.form.assignee = el.dataset.g ? null : (el.dataset.m || null);
     document.querySelectorAll('#fPeople .person').forEach(b => b.classList.toggle('on', b === el));
   },
   async savechore(el) {
@@ -755,7 +868,8 @@ const ACT = {
       category: $('#fCat').value.trim() || null,
       notes: $('#fNotes').value.trim() || null,
       start_date: start, end_date: end, recurrence: rec,
-      default_assignee: S.form.assignee
+      default_assignee: S.form.group ? null : S.form.assignee,
+      assignee_group: S.form.group || null
     };
     el.disabled = true;
     const { error } = id
@@ -780,6 +894,52 @@ const ACT = {
   },
 
   member(el) { if (isAdmin()) openMemberSheet(el.dataset.id); },
+  group(el) { if (isAdmin()) openGroupSheet(el.dataset.id); },
+  addgroup() { openGroupSheet(null); },
+  gpick(el) {
+    const id = el.dataset.m;
+    const i = S.gpick.indexOf(id);
+    if (i >= 0) S.gpick.splice(i, 1); else S.gpick.push(id);
+    $('#gPeople').innerHTML = groupPickHtml();
+  },
+  async savegroup(el) {
+    const id = el.dataset.id;
+    const name = $('#gName').value.trim();
+    if (!name) return toast('Name the group', true);
+    if (S.gpick.length < 2) return toast('Pick at least two people to take turns', true);
+    el.disabled = true;
+    try {
+      let gid = id;
+      if (id) {
+        const { error } = await sb.from('groups').update({ name }).eq('id', id);
+        if (error) throw error;
+        const { error: de } = await sb.from('group_members').delete().eq('group_id', id);
+        if (de) throw de;
+      } else {
+        const { data, error } = await sb.from('groups').insert({ household_id: S.hid, name }).select().single();
+        if (error) throw error;
+        gid = data.id;
+      }
+      const rows = S.gpick.map((m, i) => ({ group_id: gid, member_id: m, household_id: S.hid, position: i }));
+      const { error: ie } = await sb.from('group_members').insert(rows);
+      if (ie) throw ie;
+    } finally { el.disabled = false; }
+    closeSheet();
+    await loadHousehold();
+    renderMain();
+    toast(id ? 'Group updated' : 'Group created');
+  },
+  async delgroup(el) {
+    const g = groupById(el.dataset.id);
+    const uses = S.chores.filter(c => c.assignee_group === g.id).length;
+    if (!confirm('Delete "' + g.name + '"?' + (uses ? ' ' + uses + ' chore' + (uses === 1 ? '' : 's') + ' using it will become unassigned.' : ''))) return;
+    const { error } = await sb.from('groups').delete().eq('id', g.id);
+    if (error) throw error;
+    closeSheet();
+    await loadHousehold();
+    renderMain();
+    toast('Group deleted');
+  },
   addmember() { openMemberSheet(null); },
   color(el) {
     S.pickColor = el.dataset.c;
