@@ -1,4 +1,4 @@
-// Homeroll push: sends a chore reminder to the phones of the person assigned.
+// Homeroll push: chore reminders sent by a Head of Household, plus the automatic daily reminders.
 // The push signing keys are made on first use and kept in the private app_secrets table.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import * as webpush from "jsr:@negrel/webpush@0.5.0";
@@ -63,14 +63,135 @@ function fmt(s: string) {
   return `${DAYS[t.getUTCDay()]}, ${MONTHS[m - 1]} ${d}`;
 }
 
+// Send one message to a list of phones. Phones that are gone are removed. Returns how many got it.
+async function pushAll(subs: any[], payload: string): Promise<number> {
+  let sent = 0;
+  for (const s of subs) {
+    try {
+      await server!.subscribe({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } } as any)
+        .pushTextMessage(payload, { ttl: 86400, urgency: webpush.Urgency.High } as any);
+      sent++;
+    } catch (e) {
+      if (e instanceof webpush.PushMessageError && e.isGone()) {
+        await db.from("push_subscriptions").delete().eq("id", s.id);
+      } else {
+        console.error("push failed", String(e));
+      }
+    }
+  }
+  return sent;
+}
+
+// Local date, minutes after midnight and weekday in a time zone.
+function localNow(tz: string) {
+  const parts: Record<string, string> = {};
+  for (const p of new Intl.DateTimeFormat("en-US", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false, weekday: "short",
+  }).formatToParts(new Date())) parts[p.type] = p.value;
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    minutes: (parseInt(parts.hour, 10) % 24) * 60 + parseInt(parts.minute, 10),
+    weekend: parts.weekday === "Sat" || parts.weekday === "Sun",
+  };
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// Automatic reminders, called every half hour by the scheduler (pg_cron) with the private cron token.
+//  day     (noon weekends, 4 pm weekdays): each person gets their unfinished chores for today.
+//  evening (8:30 pm every day): each person gets what they still have not done; Heads of Household
+//          instead get one list of the whole household's unfinished chores, their own first.
+async function digest(req: Request, body: any) {
+  const { data: tokRow } = await db.from("app_secrets").select("value").eq("name", "cron").maybeSingle();
+  const want = tokRow?.value?.token;
+  if (!want || req.headers.get("x-cron-token") !== want) return json({ error: "Not allowed" }, 401);
+  await setup();
+  const { data: households, error } = await db.from("households")
+    .select("id,timezone,weekday_min,weekend_min,evening_min");
+  if (error) throw error;
+  const results = [];
+  for (const h of households || []) {
+    const now = localNow(h.timezone || "America/Chicago");
+    const forced = body.force_household === h.id;
+    let slot: string | null = null;
+    if (forced) slot = body.force_slot === "day" ? "day" : "evening";
+    else {
+      const half = now.minutes - (now.minutes % 30);
+      if (half === (now.weekend ? h.weekend_min : h.weekday_min)) slot = "day";
+      else if (half === h.evening_min) slot = "evening";
+    }
+    if (!slot) continue;
+    if (!forced) {
+      const ins = await db.from("digest_log").insert({ household_id: h.id, local_date: now.date, slot });
+      if (ins.error) continue; // already sent
+    }
+    const { data: items, error: ie } = await db.rpc("digest_items", { p_household: h.id, p_date: now.date });
+    if (ie) { console.error("digest items", ie); continue; }
+    const list = (items || []) as { chore_name: string; assignee: string | null }[];
+    const { data: members } = await db.from("members").select("id,name,role").eq("household_id", h.id);
+    const nameOf = new Map((members || []).map((m: any) => [m.id, m.name]));
+    const admins = new Set((members || []).filter((m: any) => m.role === "admin").map((m: any) => m.id));
+
+    const byPerson = new Map<string, string[]>();
+    for (const it of list) {
+      if (!it.assignee) continue;
+      if (!byPerson.has(it.assignee)) byPerson.set(it.assignee, []);
+      byPerson.get(it.assignee)!.push(it.chore_name);
+    }
+
+    let sent = 0;
+    // Each person's own list (in the evening, Heads of Household get the household list instead).
+    for (const [memberId, names] of byPerson) {
+      if (slot === "evening" && admins.has(memberId)) continue;
+      const { data: subs } = await db.from("push_subscriptions").select("*").eq("member_id", memberId);
+      if (!subs || !subs.length) continue;
+      names.sort((a, b) => a.localeCompare(b));
+      sent += await pushAll(subs, JSON.stringify({
+        title: slot === "evening" ? `Still to do today: ${plural(names.length, "chore")}` : `${plural(names.length, "chore")} left today`,
+        body: names.join(", "),
+        url: APP_URL,
+        tag: `${slot}|${now.date}`,
+      }));
+    }
+
+    // 8:30 pm household list for Heads of Household.
+    if (slot === "evening" && list.length) {
+      for (const adminId of admins) {
+        const { data: subs } = await db.from("push_subscriptions").select("*").eq("member_id", adminId);
+        if (!subs || !subs.length) continue;
+        const groups = new Map<string, string[]>();
+        const label = (id: string | null) => !id ? "Nobody" : id === adminId ? "You" : (nameOf.get(id) || "Someone");
+        for (const it of list) {
+          const k = label(it.assignee);
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k)!.push(it.chore_name);
+        }
+        const order = [...groups.keys()].sort((a, b) =>
+          (a === "You" ? -1 : b === "You" ? 1 : a === "Nobody" ? 1 : b === "Nobody" ? -1 : a.localeCompare(b)));
+        sent += await pushAll(subs, JSON.stringify({
+          title: `Household: ${plural(list.length, "chore")} not done`,
+          body: order.map(k => `${k}: ${groups.get(k)!.sort((a, b) => a.localeCompare(b)).join(", ")}`).join(" · "),
+          url: APP_URL,
+          tag: `household|${now.date}`,
+        }));
+      }
+    }
+    results.push({ household: h.id, date: now.date, slot, chores: list.length, people: byPerson.size, sent });
+  }
+  return json({ ok: true, results });
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   try {
+    const body = await req.json().catch(() => ({}));
+    if (body.action === "digest") return await digest(req, body);
+
     const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
     const { data: u, error: ue } = await db.auth.getUser(token);
     if (ue || !u?.user) return json({ error: "Not signed in" }, 401);
     const uid = u.user.id;
-    const body = await req.json().catch(() => ({}));
     await setup();
 
     if (body.action === "publicKey") return json({ publicKey });
@@ -105,20 +226,7 @@ Deno.serve(async (req) => {
       tag: `${choreId}|${date}`,
     });
 
-    let sent = 0;
-    for (const s of subs) {
-      try {
-        await server!.subscribe({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } } as any)
-          .pushTextMessage(payload, { ttl: 86400, urgency: webpush.Urgency.High } as any);
-        sent++;
-      } catch (e) {
-        if (e instanceof webpush.PushMessageError && e.isGone()) {
-          await db.from("push_subscriptions").delete().eq("id", s.id);
-        } else {
-          console.error("push failed", String(e));
-        }
-      }
-    }
+    const sent = await pushAll(subs, payload);
     return json({ sent, name: who?.name });
   } catch (e) {
     console.error(e);
