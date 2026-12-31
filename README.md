@@ -14,6 +14,22 @@ A shared household chore calendar. Install it from the browser to your home scre
 - **Turning on notifications:** each person goes to **More → Notifications → Turn on notifications**. On iPhone this only works after adding Homeroll to the Home Screen (iOS 16.4 or later).
 - **Sending a reminder:** a HoH taps a chore on the calendar, adds an optional note, and taps **Send reminder**. It goes to every phone the assigned person has turned notifications on for.
 
+## Automatic reminders
+
+- **Setup:** run `supabase-vacation.sql` and then `supabase-schedule.sql`, and redeploy the `push` function.
+- **Daytime:** at noon on Saturday and Sunday and 4 pm Monday to Friday, each person gets their unfinished chores for the day.
+- **8:30 pm every day:** each person gets what they still haven't done. Heads of Household instead get one list of the whole household's unfinished chores, with their own first. People with nothing left get nothing.
+- **How it runs:** a `pg_cron` job calls the `push` function every half hour with a private token kept in `app_secrets`. The times are in `households` (`weekday_min`, `weekend_min`, `evening_min`, in minutes after midnight, on the hour or half hour) and `timezone`. `digest_log` makes sure each reminder goes out only once a day.
+
+## Vacation mode
+
+- **Who controls it:** Heads of Household schedule vacations from the Family tab. A vacation pauses chores from the day you leave until the day you're back.
+- **Everyone:** every chore is paused, nothing shows as missed, and no reminders are sent.
+- **Some people:** pick just the people who are away.
+  - In a rotation, an away person's turn goes to the next person home.
+  - Chores that are only theirs stay on the calendar with nobody assigned, so a HoH can hand them off.
+- **Keeping things in step:** the rules are in both `app.js` (`assigneeInfo`, `rotationTurns`) and the database (`chore_assignee` in `supabase-vacation.sql`).
+
 ## Rotation groups
 
 - **Setup:** run `supabase-groups.sql`.

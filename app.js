@@ -17,7 +17,8 @@ const S = {
   week: null, mine: false, tab: 'cal', channel: null,
   form: null, pickColor: null, join: null, sheetKey: null,
   pushMembers: new Set(),
-  groups: [], groupMembers: [], overrides: [], rotCache: {}
+  groups: [], groupMembers: [], overrides: [], rotCache: {},
+  vacations: [], vacationMembers: [], awayCache: {}
 };
 
 // ---------- small helpers ----------
@@ -89,9 +90,11 @@ async function loadHousehold() {
     sb.from('groups').select('*').eq('household_id', hid).order('name'),
     sb.from('group_members').select('*').eq('household_id', hid).order('position'),
     sb.from('occurrences').select('chore_id,date,assignee_set,assignee_id,skipped').eq('household_id', hid)
-      .lte('date', we).or('assignee_set.eq.true,skipped.eq.true')
+      .lte('date', we).or('assignee_set.eq.true,skipped.eq.true'),
+    sb.from('vacations').select('*').eq('household_id', hid).order('start_date'),
+    sb.from('vacation_members').select('*').eq('household_id', hid)
   ]);
-  const [g, gm, ov] = rest;
+  const [g, gm, ov, vac, vm] = rest;
   S.pushMembers = new Set(p.error ? [] : (p.data || []).map(x => x.member_id));
   for (const r of [h, m, c, o]) if (r.error) throw r.error;
   if (hid !== S.hid) return; // switched while loading
@@ -103,6 +106,9 @@ async function loadHousehold() {
   S.groupMembers = gm.error ? [] : (gm.data || []);
   S.overrides = ov.error ? [] : (ov.data || []);
   S.rotCache = {};
+  S.vacations = vac.error ? [] : (vac.data || []);
+  S.vacationMembers = vm.error ? [] : (vm.data || []);
+  S.awayCache = {};
   S.me = S.members.find(x => x.user_id === S.uid) || null;
 }
 
@@ -186,13 +192,13 @@ async function disablePush() {
 function pushCardHtml() {
   let body;
   if (pushOnHere()) {
-    body = '<p>On for this phone. You get a notification when a Head of Household sends you a reminder.</p><button class="btn" data-act="pushoff">Turn off</button>';
+    body = '<p>On for this phone. You get your unfinished chores at noon on weekends and 4 pm on weekdays, and again at 8:30 pm if any are still not done. Heads of Household get the whole household&#39;s list at 8:30 pm. Plus any reminder a Head of Household sends you.</p><button class="btn" data-act="pushoff">Turn off</button>';
   } else if (isIOS() && !isStandalone()) {
     body = '<p>On iPhone, add Homeroll to your Home Screen first (Share, then Add to Home Screen). Then open it from there and turn notifications on.</p>';
   } else if (!pushSupported()) {
     body = '<p>This browser cannot get notifications.</p>';
   } else {
-    body = '<p>Get a notification when a Head of Household sends you a chore reminder.</p><button class="btn primary" data-act="pushon">Turn on notifications</button>';
+    body = '<p>Get your unfinished chores at noon on weekends, 4 pm on weekdays and 8:30 pm, plus reminders a Head of Household sends you.</p><button class="btn primary" data-act="pushon">Turn on notifications</button>';
   }
   return `<div class="card"><h2>Notifications</h2>${body}</div>`;
 }
@@ -210,7 +216,7 @@ function subscribe() {
   if (S.channel) { sb.removeChannel(S.channel); S.channel = null; }
   const hid = S.hid;
   const ch = sb.channel('hh-' + hid);
-  ['members', 'chores', 'occurrences', 'groups', 'group_members'].forEach(t =>
+  ['members', 'chores', 'occurrences', 'groups', 'group_members', 'vacations', 'vacation_members'].forEach(t =>
     ch.on('postgres_changes', { event: '*', schema: 'public', table: t, filter: `household_id=eq.${hid}` }, queueRefresh));
   ch.on('postgres_changes', { event: '*', schema: 'public', table: 'households', filter: `id=eq.${hid}` }, queueRefresh);
   ch.subscribe();
@@ -240,32 +246,63 @@ function groupOrder(gid) {
     .map(x => x.member_id);
 }
 function groupNames(gid) { return groupOrder(gid).map(id => (memberById(id) || {}).name).filter(Boolean); }
-// Whose turn it is on each day a group chore comes up, through `upTo`.
-// Turns go in order; a day given to someone else (or removed) does not use up the skipped person's turn.
-// Must match chore_assignee() in supabase-groups.sql.
+// ---------- vacations ----------
+// A vacation runs from start_date up to (not including) end_date, the day people are back.
+const vacationsOn = d => S.vacations.filter(v => d >= v.start_date && d < v.end_date);
+const hhPaused = d => vacationsOn(d).some(v => v.everyone);
+function awaySet(d) {
+  if (S.awayCache[d]) return S.awayCache[d];
+  const s = new Set();
+  for (const v of vacationsOn(d)) {
+    if (v.everyone) S.members.forEach(m => s.add(m.id));
+    else S.vacationMembers.filter(x => x.vacation_id === v.id).forEach(x => s.add(x.member_id));
+  }
+  S.awayCache[d] = s;
+  return s;
+}
+
+// Whose turn it is on each day a group chore comes up, through `upTo` (null: whole group away).
+// Turns go in order. People who are away are skipped to the next person home. A day given to
+// someone else (or removed) does not use up the skipped person's turn.
+// Must match chore_assignee() in supabase-vacation.sql.
 function rotationTurns(c, upTo) {
   const cached = S.rotCache[c.id];
   if (cached && cached.upTo >= upTo) return cached.turns;
   const ids = groupOrder(c.assignee_group);
+  const n = ids.length;
   const turns = {};
-  if (ids.length) {
+  if (n) {
     const ov = new Map(S.overrides.filter(o => o.chore_id === c.id).map(o => [o.date, o]));
     let idx = 0;
     for (let d = c.start_date; d <= upTo; d = R.addDays(d, 1)) {
       if (!R.matches(c, d)) continue;
-      const sched = ids[idx % ids.length];
-      turns[d] = sched;
+      const away = awaySet(d);
+      let k = 0;
+      while (k < n && away.has(ids[(idx + k) % n])) k++;
+      if (k === n) { turns[d] = null; continue; }
+      const p = (idx + k) % n;
+      turns[d] = ids[p];
       const o = ov.get(d);
-      if (o && (o.skipped || (o.assignee_set && o.assignee_id !== sched))) continue;
-      idx++;
+      if (o && (o.skipped || (o.assignee_set && o.assignee_id !== ids[p]))) { idx = p; continue; }
+      idx = p + 1;
     }
   }
   S.rotCache[c.id] = { upTo, turns };
   return turns;
 }
-function scheduledAssignee(c, date) {
-  if (!c.assignee_group) return c.default_assignee;
-  return rotationTurns(c, R.addDays(S.week, 6) > date ? R.addDays(S.week, 6) : date)[date] || null;
+// Who a chore belongs to on a day: { id, away (the person away), groupAway }.
+function assigneeInfo(c, date, o) {
+  if (hhPaused(date)) return { id: null };
+  const away = awaySet(date);
+  if (o && o.assignee_set) {
+    return o.assignee_id && away.has(o.assignee_id) ? { id: null, away: o.assignee_id } : { id: o.assignee_id };
+  }
+  if (!c.assignee_group) {
+    return c.default_assignee && away.has(c.default_assignee) ? { id: null, away: c.default_assignee } : { id: c.default_assignee };
+  }
+  const we = R.addDays(S.week, 6);
+  const t = rotationTurns(c, we > date ? we : date)[date];
+  return t ? { id: t } : { id: null, groupAway: t === null };
 }
 
 // ---------- week items ----------
@@ -276,13 +313,17 @@ function weekItems() {
   const occMap = new Map(S.occ.map(o => [o.chore_id + '|' + o.date, o]));
   const choreMap = new Map(S.chores.map(c => [c.id, c]));
   const items = [];
-  const mk = (c, date, show, o) => ({
+  const mk = (c, date, show, o) => {
+    const info = assigneeInfo(c, date, o);
+    return {
     key: c.id + '|' + date, chore: c, date, show, o,
-    assignee: o && o.assignee_set ? o.assignee_id : scheduledAssignee(c, date),
+    assignee: info.id, awayId: info.away || null, groupAway: !!info.groupAway,
+    paused: hhPaused(show),
     rotating: !!c.assignee_group && !(o && o.assignee_set),
     done: !!(o && o.completed_at),
     moved: !!(o && o.moved_to && o.moved_to !== o.date)
-  });
+    };
+  };
   for (const c of S.chores) {
     for (const d of dates) {
       if (!R.matches(c, d)) continue;
@@ -338,7 +379,9 @@ function calView() {
   const { dates, items } = weekItems();
   const t = today();
   const days = dates.map(d => {
-    let list = items.filter(it => it.show === d);
+    const vacs = vacationsOn(d);
+    const paused = vacs.find(v => v.everyone);
+    let list = paused ? [] : items.filter(it => it.show === d);
     if (S.mine) list = list.filter(it => it.assignee === S.me.id);
     list.sort((a, b) => (a.done - b.done) || a.chore.name.localeCompare(b.chore.name));
     const chips = list.map(it => chipHtml(it, t)).join('');
@@ -348,7 +391,8 @@ function calView() {
           <div><span class="dname">${DL[R.dow(d)]}</span><span class="ddate">${fmtShort(d)}</span>${d === t ? '<span class="badge">Today</span>' : ''}</div>
           ${isAdmin() ? `<button class="add" data-act="addchore" data-date="${d}" aria-label="Add chore">+</button>` : ''}
         </div>
-        ${chips || `<div class="empty">${S.mine ? 'Nothing for you' : 'No chores'}</div>`}
+        ${vacationBanner(d, vacs)}
+        ${paused ? '' : chips || `<div class="empty">${S.mine ? 'Nothing for you' : 'No chores'}</div>`}
       </section>`;
   }).join('');
   const thisWeek = S.week === R.weekStart(t);
@@ -369,11 +413,21 @@ function calView() {
     ${!S.chores.length && isAdmin() ? '<p class="hint">Tap <b>+</b> on any day, or open the <b>Chores</b> tab, to add your first chore.</p>' : ''}`;
 }
 
+function vacationBanner(d, vacs) {
+  if (!vacs.length) return '';
+  const whole = vacs.find(v => v.everyone);
+  if (whole) return `<div class="vac">🏖 ${esc(whole.name || 'Vacation')} · chores paused</div>`;
+  const names = [...awaySet(d)].map(id => (memberById(id) || {}).name).filter(Boolean);
+  return names.length ? `<div class="vac sm">🏖 Away: ${names.map(esc).join(', ')}</div>` : '';
+}
+
 function chipHtml(it, t) {
   const a = memberById(it.assignee);
   const missed = !it.done && it.show < t;
   const color = a ? a.color : '#B8B2A7';
   const meta = [(a ? esc(a.name) : 'Unassigned') + (it.rotating ? ' ↻' : '')];
+  if (it.awayId) meta.push(esc((memberById(it.awayId) || {}).name || 'Someone') + ' away');
+  else if (it.groupAway) meta.push('everyone away');
   if (it.chore.category) meta.push(esc(it.chore.category));
   if (it.moved) meta.push('moved');
   return `
@@ -431,7 +485,61 @@ function familyView() {
       </div>` : ''}
     <div class="list">${rows}</div>
     ${admin ? '<button class="btn ghost full" data-act="addmember">+ Add someone without a phone</button>' : ''}
-    ${groupsSection(admin)}`;
+    ${groupsSection(admin)}
+    ${vacationsSection(admin)}`;
+}
+
+function vacationsSection(admin) {
+  const t = today();
+  const list = S.vacations.filter(v => v.end_date > t);
+  const rows = list.map(v => {
+    const who = v.everyone ? 'Everyone · all chores paused'
+      : S.vacationMembers.filter(x => x.vacation_id === v.id).map(x => (memberById(x.member_id) || {}).name).filter(Boolean).map(esc).join(', ') + ' away';
+    const when = v.start_date <= t ? `Now · back ${fmtShort(v.end_date)}` : `${fmtShort(v.start_date)} · back ${fmtShort(v.end_date)}`;
+    return `
+      <button class="li" data-act="vacation" data-id="${v.id}">
+        <span class="av vac-av">🏖</span>
+        <span class="li-main"><span class="li-title">${esc(v.name || 'Vacation')}</span>
+        <span class="li-sub">${when} · ${who}</span></span>
+        ${admin ? '<span class="chev">›</span>' : ''}
+      </button>`;
+  }).join('');
+  if (!admin && !rows) return '';
+  return `
+    <h2 class="sec">Vacations</h2>
+    ${rows ? `<div class="list">${rows}</div>` : '<p class="fine">Going away? A vacation pauses chores until the day you are back, for the whole household or just the people who are away.</p>'}
+    ${admin ? '<button class="btn ghost full" data-act="addvacation">+ Schedule a vacation</button>' : ''}`;
+}
+
+function openVacationSheet(id) {
+  const v = id ? S.vacations.find(x => x.id === id) : null;
+  S.vac = {
+    everyone: v ? v.everyone : true,
+    members: new Set(v ? S.vacationMembers.filter(x => x.vacation_id === v.id).map(x => x.member_id) : [])
+  };
+  const start = v ? v.start_date : today();
+  const end = v ? v.end_date : R.addDays(today(), 7);
+  openSheet(`
+    <div class="sh-head"><h2>${v ? 'Edit vacation' : 'Schedule a vacation'}</h2><button class="x" data-act="close" aria-label="Close">✕</button></div>
+    <p class="sh-sub">Chores are paused from the day you leave. They start again on the day you are back.</p>
+    <label>Name <span class="opt">optional</span><input id="vName" maxlength="40" value="${esc(v ? v.name : '')}" placeholder="Florida trip" autocomplete="off"></label>
+    <label>Leave on<input type="date" id="vStart" value="${start}"></label>
+    <label>Back on<input type="date" id="vEnd" value="${end}"></label>
+    <h3>Who is away</h3>
+    <div class="people" id="vPeople">${vacationPickHtml()}</div>
+    <p class="fine" id="vHint">${vacationHint()}</p>
+    <button class="btn primary full" data-act="savevacation" data-id="${id || ''}">Save vacation</button>
+    ${v ? `<button class="btn ghost full danger-t" data-act="delvacation" data-id="${id}">${v.start_date <= today() ? 'End vacation now' : 'Cancel vacation'}</button>` : ''}
+  `, 'vacation');
+}
+function vacationPickHtml() {
+  return `<button type="button" class="person grp ${S.vac.everyone ? 'on' : ''}" data-act="vpick" data-m="">🏖 Everyone</button>` +
+    S.members.map(m => `<button type="button" class="person ${!S.vac.everyone && S.vac.members.has(m.id) ? 'on' : ''}" style="--c:${esc(m.color)}" data-act="vpick" data-m="${m.id}"><span class="dot"></span>${esc(m.name)}</button>`).join('');
+}
+function vacationHint() {
+  return S.vac.everyone
+    ? 'Every chore in the household is paused. No reminders are sent.'
+    : 'Only these people are away. Their turns in a rotation go to the next person home. Chores that are only theirs stay on the calendar with nobody assigned, so you can hand them off.';
 }
 
 function groupsSection(admin) {
@@ -565,6 +673,7 @@ function openOccSheet(key) {
         <button class="person ${!it.assignee && !it.rotating ? 'on' : ''}" data-act="assign" data-key="${key}" data-m=""><span class="dot none"></span>Nobody</button>
         ${c.assignee_group && !it.rotating ? `<button class="person grp" data-act="assign" data-key="${key}" data-m="__rot">↻ Back to rotation</button>` : ''}
       </div>
+      ${awayNote(it)}
       ${rotationNote(it)}
       ${reminderHtml(it, a, key)}
       <h3>Move to another day <span class="opt">this day only</span></h3>
@@ -574,6 +683,15 @@ function openOccSheet(key) {
         <button class="btn ghost" data-act="editchore" data-id="${c.id}">Edit the whole chore</button>
       </div>` : `<p class="who">Assigned to <b>${a ? esc(a.name) : 'nobody'}</b>.</p>${rotationNote(it)}`}
   `, 'occ:' + key);
+}
+
+function awayNote(it) {
+  if (it.awayId) {
+    const n = esc((memberById(it.awayId) || {}).name || 'They');
+    return `<p class="fine">🏖 ${n} is away on vacation, so nobody has this day. Tap someone above to hand it off.</p>`;
+  }
+  if (it.groupAway) return '<p class="fine">🏖 Everyone in this rotation is away, so nobody has this day. Tap someone above to hand it off.</p>';
+  return '';
 }
 
 function rotationNote(it) {
@@ -895,6 +1013,72 @@ const ACT = {
 
   member(el) { if (isAdmin()) openMemberSheet(el.dataset.id); },
   group(el) { if (isAdmin()) openGroupSheet(el.dataset.id); },
+  vacation(el) { if (isAdmin()) openVacationSheet(el.dataset.id); },
+  addvacation() { openVacationSheet(null); },
+  vpick(el) {
+    const id = el.dataset.m;
+    if (!id) { S.vac.everyone = true; S.vac.members.clear(); }
+    else {
+      S.vac.everyone = false;
+      S.vac.members.has(id) ? S.vac.members.delete(id) : S.vac.members.add(id);
+    }
+    $('#vPeople').innerHTML = vacationPickHtml();
+    $('#vHint').textContent = vacationHint();
+  },
+  async savevacation(el) {
+    const id = el.dataset.id;
+    const start = $('#vStart').value, end = $('#vEnd').value;
+    if (!start || !end) return toast('Pick both dates', true);
+    if (end <= start) return toast('The back date must be after the leave date', true);
+    if (!S.vac.everyone && !S.vac.members.size) return toast('Pick who is away, or Everyone', true);
+    if (!S.vac.everyone && S.vac.members.size === S.members.length) { S.vac.everyone = true; S.vac.members.clear(); }
+    const row = { household_id: S.hid, name: $('#vName').value.trim() || null, start_date: start, end_date: end, everyone: S.vac.everyone };
+    el.disabled = true;
+    try {
+      let vid = id;
+      if (id) {
+        const { error } = await sb.from('vacations').update(row).eq('id', id);
+        if (error) throw error;
+        const { error: de } = await sb.from('vacation_members').delete().eq('vacation_id', id);
+        if (de) throw de;
+      } else {
+        const { data, error } = await sb.from('vacations').insert(row).select().single();
+        if (error) throw error;
+        vid = data.id;
+      }
+      if (!S.vac.everyone) {
+        const rows = [...S.vac.members].map(m => ({ vacation_id: vid, member_id: m, household_id: S.hid }));
+        const { error: ie } = await sb.from('vacation_members').insert(rows);
+        if (ie) throw ie;
+      }
+    } finally { el.disabled = false; }
+    closeSheet();
+    await loadHousehold();
+    renderMain();
+    toast(id ? 'Vacation updated' : 'Vacation scheduled');
+  },
+  async delvacation(el) {
+    const v = S.vacations.find(x => x.id === el.dataset.id);
+    const t = today();
+    if (v.start_date <= t) {
+      if (!confirm('End this vacation now? Chores start again today.')) return;
+      if (t <= v.start_date) {
+        const { error } = await sb.from('vacations').delete().eq('id', v.id);
+        if (error) throw error;
+      } else {
+        const { error } = await sb.from('vacations').update({ end_date: t }).eq('id', v.id);
+        if (error) throw error;
+      }
+    } else {
+      if (!confirm('Cancel this vacation?')) return;
+      const { error } = await sb.from('vacations').delete().eq('id', v.id);
+      if (error) throw error;
+    }
+    closeSheet();
+    await loadHousehold();
+    renderMain();
+    toast('Vacation ' + (v.start_date <= t ? 'ended' : 'cancelled'));
+  },
   addgroup() { openGroupSheet(null); },
   gpick(el) {
     const id = el.dataset.m;
@@ -1050,6 +1234,11 @@ const ACT = {
     const { data: hid, error } = await sb.rpc('create_household', { p_name: name, p_member_name: me, p_color: S.pickColor });
     el.disabled = false;
     if (error) throw error;
+    // Daily reminders follow this phone's time zone.
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) await sb.from('households').update({ timezone: tz }).eq('id', hid);
+    } catch (e) { console.warn(e); }
     closeSheet();
     await loadMemberships();
     await openHousehold(hid);
