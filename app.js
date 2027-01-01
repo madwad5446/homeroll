@@ -121,7 +121,29 @@ async function openHousehold(hid) {
   subscribe();
   S.tab = 'cal';
   renderMain();
+  scrollToToday();
   syncPush();
+}
+
+// Open on today: scroll the calendar so today's chores sit right under the header.
+function scrollToToday() {
+  requestAnimationFrame(() => {
+    const el = document.querySelector('.day.today');
+    if (!el) return;
+    const head = document.querySelector('.top');
+    const top = el.getBoundingClientRect().top + window.scrollY - (head ? head.offsetHeight : 0) - 8;
+    window.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+  });
+}
+// Coming back to the app after a while (or on a new day) also goes to this week and today.
+async function backToToday() {
+  S.week = R.weekStart(today());
+  S.tab = 'cal';
+  closeSheet();
+  await loadHousehold();
+  if (!S.me || !S.household) { await lostHousehold(); return; }
+  renderMain();
+  scrollToToday();
 }
 
 // ---------- push notifications ----------
@@ -879,7 +901,7 @@ const ACT = {
   tab(el) { S.tab = el.dataset.tab; renderMain(); window.scrollTo(0, 0); },
   async prev() { S.week = R.addDays(S.week, -7); await loadHousehold(); renderMain(); },
   async next() { S.week = R.addDays(S.week, 7); await loadHousehold(); renderMain(); },
-  async thisweek() { S.week = R.weekStart(today()); await loadHousehold(); renderMain(); },
+  async thisweek() { S.week = R.weekStart(today()); await loadHousehold(); renderMain(); scrollToToday(); },
   mine(el) { S.mine = el.dataset.v === '1'; renderMain(); },
   occ(el) { openOccSheet(el.dataset.key); },
 
@@ -1300,7 +1322,16 @@ document.addEventListener('touchend', e => {
   if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) (dx < 0 ? ACT.next() : ACT.prev()).catch(console.warn);
 }, { passive: true });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.hid) queueRefresh(); });
+let hiddenAt = 0, hiddenDay = '';
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); hiddenDay = today(); return; }
+  if (!S.hid) return;
+  if (hiddenAt && (Date.now() - hiddenAt > 30 * 60 * 1000 || hiddenDay !== today())) {
+    backToToday().catch(e => console.warn(e));
+  } else {
+    queueRefresh();
+  }
+});
 
 // ---------- start ----------
 async function boot(joinCode) {
